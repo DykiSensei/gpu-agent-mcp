@@ -1,0 +1,107 @@
+name: gpu-agent-mcp
+
+services:
+  api:
+    build: .
+    image: gpu-agent-mcp:0.1.0
+    user: "10001:10000"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    ports:
+      - "127.0.0.1:${GPU_AGENT_BIND_PORT:-18090}:18090"
+    environment:
+      GPU_AGENT_POLICY_TOML: /etc/gpu-agent-mcp/config.toml
+      GPU_AGENT_STATE_DIR: /var/lib/gpu-agent-mcp/state
+      GPU_AGENT_FILES_DIR: /var/lib/gpu-agent-mcp/files
+      GPU_AGENT_WORKER_HOME: /var/lib/gpu-agent-worker
+      GPU_AGENT_KEY_HMAC_SECRET: ${GPU_AGENT_KEY_HMAC_SECRET:?required}
+      GPU_AGENT_HOST: 0.0.0.0
+      GPU_AGENT_PORT: "18090"
+      GPU_AGENT_PROVIDER: ${GPU_AGENT_PROVIDER:-colab}
+      GPU_AGENT_USAGE_FROM_DB: "true"
+      GPU_AGENT_DRIVE_BROKER_UPSTREAM: http://worker:18091/internal/drive-token
+      GPU_AGENT_TRUST_PROXY: ${GPU_AGENT_TRUST_PROXY:-true}
+      GPU_AGENT_ALLOWED_HOSTS: ${GPU_AGENT_ALLOWED_HOSTS:-gpu.example.com,127.0.0.1,localhost}
+      GPU_AGENT_ALLOWED_ORIGINS: ${GPU_AGENT_ALLOWED_ORIGINS:-https://gpu.example.com}
+    volumes:
+      - ${GPU_AGENT_POLICY_HOST_PATH:-./config.example.toml}:/etc/gpu-agent-mcp/config.toml:ro
+      - gpu_agent_state:/var/lib/gpu-agent-mcp/state
+      - gpu_agent_files:/var/lib/gpu-agent-mcp/files
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18090/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    mem_limit: 384m
+    networks:
+      - gpu_agent_net
+
+  worker:
+    build: .
+    image: gpu-agent-mcp:0.1.0
+    command: ["gpu-agent-worker"]
+    user: "10002:10000"
+    restart: unless-stopped
+    environment:
+      HOME: /var/lib/gpu-agent-worker
+      GPU_AGENT_POLICY_TOML: /etc/gpu-agent-mcp/config.toml
+      GPU_AGENT_STATE_DIR: /var/lib/gpu-agent-mcp/state
+      GPU_AGENT_FILES_DIR: /var/lib/gpu-agent-mcp/files
+      GPU_AGENT_WORKER_HOME: /var/lib/gpu-agent-worker
+      GPU_AGENT_KEY_HMAC_SECRET: ${GPU_AGENT_KEY_HMAC_SECRET:?required}
+      GPU_AGENT_PROVIDER: ${GPU_AGENT_PROVIDER:-colab}
+      GPU_AGENT_ALLOWED_ORIGINS: ${GPU_AGENT_ALLOWED_ORIGINS:-https://gpu.example.com}
+      GPU_AGENT_DRIVE_BROKER_URL: ${GPU_AGENT_DRIVE_BROKER_URL:-https://gpu.example.com/internal/drive-token}
+      GPU_AGENT_DRIVE_BROKER_BIND_PORT: "18091"
+    volumes:
+      - ${GPU_AGENT_POLICY_HOST_PATH:-./config.example.toml}:/etc/gpu-agent-mcp/config.toml:ro
+      - gpu_agent_state:/var/lib/gpu-agent-mcp/state
+      - gpu_agent_files:/var/lib/gpu-agent-mcp/files
+      - gpu_agent_worker_home:/var/lib/gpu-agent-worker
+    mem_limit: 512m
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - gpu_agent_net
+
+  watchdog:
+    build: .
+    image: gpu-agent-mcp:0.1.0
+    command: ["gpu-agent-watchdog"]
+    user: "10002:10000"
+    restart: unless-stopped
+    environment:
+      HOME: /var/lib/gpu-agent-worker
+      GPU_AGENT_POLICY_TOML: /etc/gpu-agent-mcp/config.toml
+      GPU_AGENT_STATE_DIR: /var/lib/gpu-agent-mcp/state
+      GPU_AGENT_FILES_DIR: /var/lib/gpu-agent-mcp/files
+      GPU_AGENT_WORKER_HOME: /var/lib/gpu-agent-worker
+      GPU_AGENT_KEY_HMAC_SECRET: ${GPU_AGENT_KEY_HMAC_SECRET:?required}
+      GPU_AGENT_PROVIDER: ${GPU_AGENT_PROVIDER:-colab}
+      GPU_AGENT_ALLOWED_ORIGINS: ${GPU_AGENT_ALLOWED_ORIGINS:-https://gpu.example.com}
+      GPU_AGENT_DRIVE_BROKER_URL: ${GPU_AGENT_DRIVE_BROKER_URL:-https://gpu.example.com/internal/drive-token}
+      GPU_AGENT_DRIVE_BROKER_BIND_PORT: "18091"
+    volumes:
+      - ${GPU_AGENT_POLICY_HOST_PATH:-./config.example.toml}:/etc/gpu-agent-mcp/config.toml:ro
+      - gpu_agent_state:/var/lib/gpu-agent-mcp/state
+      - gpu_agent_files:/var/lib/gpu-agent-mcp/files
+      - gpu_agent_worker_home:/var/lib/gpu-agent-worker
+    mem_limit: 192m
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - gpu_agent_net
+
+volumes:
+  gpu_agent_state:
+  gpu_agent_files:
+  gpu_agent_worker_home:
+
+networks:
+  gpu_agent_net:
+    driver: bridge

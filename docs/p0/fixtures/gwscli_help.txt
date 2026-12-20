@@ -1,0 +1,52 @@
+# Official Google Workspace CLI (gwscli) P0.7 Fixture (captured 2026-12-19 UTC)
+
+Binary URL: https://dl.google.com/workspace-cli/linux/gwscli
+Version: gwscli version 1.0.24.1047115588
+Size: 12050583 bytes (~12 MiB)
+SHA-256: 0df5230489498a73983fde3f1671068e801bee21ef93fc64dc6e186c902f0150
+
+Install timings:
+- VPS (Ubuntu 24.04.5 LTS, 10 Mbps): 10.06 s
+- Colab CPU VM #1 (p07-vm-1): 0.18 s
+- Colab CPU VM #2 (p07-vm-2): 0.20 s
+
+External token injection:
+- Env var: GWSCLI_OAUTH_TOKEN (in-memory only, not written to disk)
+- CLI flag: --oauth_token (avoid; visible in process argv)
+
+Required OAuth scopes per Drive command (from `gwscli auth login --print-scope-only`):
+- drive create_file:            https://www.googleapis.com/auth/drive.file
+- drive upload_file_revision:   https://www.googleapis.com/auth/drive.file
+- drive trash_file:             https://www.googleapis.com/auth/drive.file
+- drive download_file_content:  https://www.googleapis.com/auth/drive.readonly
+- drive get_file_metadata:      https://www.googleapis.com/auth/drive.metadata.readonly,https://www.googleapis.com/auth/drive.readonly
+- drive search_files:           https://www.googleapis.com/auth/drive.metadata.readonly,https://www.googleapis.com/auth/drive.readonly
+- drive list_file_revisions:    https://www.googleapis.com/auth/drive.metadata.readonly
+
+Key Drive command flags:
+- drive create_file:
+  --title <str> (required)
+  --parentId <str>
+  --contentMimeType <str>
+  --disableConversionToGoogleType
+  --filePath <str> (Local file path to upload via Drive MCP resumable upload)
+  --pregeneratedId <str>
+  --addAppProperties <strArray>
+- drive download_file_content:
+  --fileId <str> (required)
+  --revisionId <str>
+  -o, --destinationPath <str>
+  --exportMimeType <str>
+  --acknowledgeAbuse
+- drive get_file_metadata:
+  --fileId <str> (required)
+  --excludeContentSnippets
+  --includeRichMetadata
+  --includeExternalityState
+  Schema fields observed: id, title, fileSize, etag, parentId, mimeType, trashed, shortcutDetails, appProperties, capabilities, modifiedTime, owner, visibility
+  Schema fields ABSENT: sha256Checksum, md5Checksum (must verify via Drive REST API or independent read-back!)
+- drive list_file_revisions:
+  --fileId <str> (required)
+  Revision fields: id, fileEtag, mimeType, modifiedTime, canDownload, pinned, lastModifyingUserName
+- drive trash_file:
+  --fileId <str> (required)

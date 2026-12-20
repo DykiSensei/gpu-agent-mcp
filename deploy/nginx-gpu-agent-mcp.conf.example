@@ -1,0 +1,133 @@
+﻿# Independent Nginx virtual host for gpu.example.com (never modifies existing sites)
+# Test with `nginx -t` before `systemctl reload nginx`.
+
+# Defined in http context: never log query strings, ticket paths, or credential headers
+log_format gpu_agent_safe '$remote_addr - [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent';
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name gpu.example.com;
+    server_tokens off;
+    access_log off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/gpu-agent-mcp;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name gpu.example.com;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/live/gpu.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/gpu.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    access_log /var/log/nginx/gpu-agent-access.log gpu_agent_safe;
+    error_log  /var/log/nginx/gpu-agent-error.log warn;
+
+    # Common reverse-proxy headers (strip untrusted forwarding headers)
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+
+    # Streamable HTTP MCP endpoint (no buffering)
+    location = /mcp {
+        client_max_body_size 1m;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 120s;
+        proxy_pass http://127.0.0.1:18090/mcp;
+    }
+
+    # OAuth 2.1 Discovery metadata (RFC 9728 / RFC 8414)
+    location = /.well-known/oauth-protected-resource {
+        proxy_pass http://127.0.0.1:18090/.well-known/oauth-protected-resource;
+    }
+
+    location = /.well-known/oauth-protected-resource/mcp {
+        proxy_pass http://127.0.0.1:18090/.well-known/oauth-protected-resource/mcp;
+    }
+
+    location = /.well-known/oauth-authorization-server {
+        proxy_pass http://127.0.0.1:18090/.well-known/oauth-authorization-server;
+    }
+
+    # OAuth 2.1 Authorization, Registration, Token & Revocation 鈥?disable URI/query logging
+    location /oauth/ {
+        access_log off;
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:18090;
+    }
+
+    # HTTP file API (P0.4 calibrated 16 MiB hard cap)
+    location /api/v1/ {
+        client_max_body_size 16m;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 120s;
+        proxy_pass http://127.0.0.1:18090;
+    }
+
+    # Short-lived download tickets 鈥?disable access logging of ticket path
+    location /d/ {
+        access_log off;
+        proxy_buffering off;
+        proxy_pass http://127.0.0.1:18090;
+    }
+
+    # Single-use upload tickets 鈥?disable access logging of ticket path
+    location /u/ {
+        access_log off;
+        client_max_body_size 16m;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 120s;
+        proxy_pass http://127.0.0.1:18090;
+    }
+
+    # Owner Passkey approval routes 鈥?disable access logging of approval ticket path
+    location /approve/ {
+        access_log off;
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:18090;
+    }
+
+    location /owner/ {
+        access_log off;
+        client_max_body_size 64k;
+        proxy_pass http://127.0.0.1:18090;
+    }
+
+    # Drive VM short-lived token broker (one-time bootstrap only)
+    location = /internal/drive-token {
+        access_log off;
+        client_max_body_size 16k;
+        proxy_pass http://127.0.0.1:18090/internal/drive-token;
+    }
+
+    location = /health {
+        access_log off;
+        proxy_pass http://127.0.0.1:18090/health;
+    }
+
+    location = /skill.md {
+        proxy_pass http://127.0.0.1:18090/skill.md;
+    }
+
+    location / {
+        return 404;
+    }
+}

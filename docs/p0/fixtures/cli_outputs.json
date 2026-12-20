@@ -1,0 +1,169 @@
+{
+  "metadata": {
+    "captured_at_utc": "2026-12-19T18:27:00Z",
+    "cli_package": "google-colab-cli",
+    "cli_version": "0.8.1",
+    "python_version": "3.12.3",
+    "os": "Ubuntu 24.04.5 LTS x86_64",
+    "auth_mode": "oauth2",
+    "keyring_backend": "keyrings.alt.file.PlaintextKeyring",
+    "sanitized": true
+  },
+  "commands": {
+    "version": {
+      "argv": ["colab", "version"],
+      "exit_code": 0,
+      "stdout": "Version: 0.8.1\n"
+    },
+    "sessions_empty": {
+      "argv": ["colab", "--config", "<state_file>", "sessions"],
+      "exit_code": 0,
+      "stdout": "[colab] No active sessions found on server.\n"
+    },
+    "sessions_single_cpu": {
+      "argv": ["colab", "--config", "<state_file>", "sessions"],
+      "exit_code": 0,
+      "stdout": "[p0-smoke-cpu] m-s-region-example000001 | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n"
+    },
+    "sessions_single_t4": {
+      "argv": ["colab", "--config", "<state_file>", "sessions"],
+      "exit_code": 0,
+      "stdout": "[p0-smoke-t4] gpu-t4-s-region-example000001 | Hardware: T4 | Shape: Standard | Variant: GPU\n"
+    },
+    "status_idle_t4": {
+      "argv": ["colab", "--config", "<state_file>", "status", "-s", "p0-smoke-t4"],
+      "exit_code": 0,
+      "stdout": "[p0-smoke-t4] gpu-t4-s-region-example000001 | Hardware: T4 | Shape: Standard | Variant: GPU | Status: IDLE\n"
+    },
+    "usage_active_1_t4": {
+      "argv": ["colab", "--config", "<state_file>", "usage"],
+      "exit_code": 0,
+      "stdout": "Current balance: 400.00 compute units\nUsage rate: 1.32/hr\nActive assignments: 1\n"
+    },
+    "new_t4": {
+      "argv": ["colab", "--config", "<state_file>", "new", "-s", "p0-smoke-t4", "--gpu", "T4"],
+      "exit_code": 0,
+      "stdout": "[colab] Creating session 'p0-smoke-t4'...\n[colab] Session READY.\n"
+    },
+    "sessions_multi_cpu": {
+      "argv": ["colab", "--config", "<state_file>", "sessions"],
+      "exit_code": 0,
+      "stdout": "[p0-multi-1] m-s-region-example000002 | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n[p0-multi-2] m-s-region-example000003 | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n"
+    },
+    "status_idle_cpu": {
+      "argv": ["colab", "--config", "<state_file>", "status", "-s", "p0-smoke-cpu"],
+      "exit_code": 0,
+      "stdout": "[p0-smoke-cpu] m-s-region-example000001 | Hardware: CPU | Shape: Standard | Variant: DEFAULT | Status: IDLE\n"
+    },
+    "status_not_found": {
+      "argv": ["colab", "--config", "<state_file>", "status", "-s", "nonexistent-p0-sess"],
+      "exit_code": 1,
+      "stdout": "[colab] Session 'nonexistent-p0-sess' not found.\n"
+    },
+    "usage_idle": {
+      "argv": ["colab", "--config", "<state_file>", "usage"],
+      "exit_code": 0,
+      "stdout": "Current balance: 400.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"
+    },
+    "usage_active_1_cpu": {
+      "argv": ["colab", "--config", "<state_file>", "usage"],
+      "exit_code": 0,
+      "stdout": "Current balance: 400.00 compute units\nUsage rate: 0.08/hr\nActive assignments: 1\n"
+    },
+    "usage_active_2_cpu": {
+      "argv": ["colab", "--config", "<state_file>", "usage"],
+      "exit_code": 0,
+      "stdout": "Current balance: 400.00 compute units\nUsage rate: 0.16/hr\nActive assignments: 2\n"
+    },
+    "new_cpu": {
+      "argv": ["colab", "--config", "<state_file>", "new", "-s", "p0-smoke-cpu"],
+      "exit_code": 0,
+      "stdout": "[colab] Creating session 'p0-smoke-cpu'...\n[colab] Session READY.\n"
+    },
+    "stop_ok": {
+      "argv": ["colab", "--config", "<state_file>", "stop", "-s", "p0-smoke-cpu"],
+      "exit_code": 0,
+      "stdout": "[colab] Stopping session 'p0-smoke-cpu'...\n[colab] Session terminated.\n"
+    },
+    "exec_ok": {
+      "argv": ["colab", "--config", "<state_file>", "exec", "-s", "p0-smoke-cpu", "-f", "main.py"],
+      "exit_code": 0,
+      "stdout": "done\n"
+    },
+    "exec_python_exception": {
+      "argv": ["colab", "--config", "<state_file>", "exec", "-s", "p0-smoke-cpu", "-f", "err_exc.py"],
+      "exit_code": 1,
+      "stdout": "before error\n---------------------------------------------------------------------------ValueError                                Traceback (most recent call last)..."
+    },
+    "exec_sys_exit_7": {
+      "argv": ["colab", "--config", "<state_file>", "exec", "-s", "p0-smoke-cpu", "-f", "err_sysexit.py"],
+      "exit_code": 7,
+      "stdout": "before sys.exit\n"
+    },
+    "exec_silence_timeout": {
+      "argv": ["colab", "--config", "<state_file>", "exec", "-s", "p0-smoke-cpu", "--timeout", "3", "-f", "silent_short.py"],
+      "exit_code": 1,
+      "stdout": "TimeoutError: Timeout waiting for output: no message from the kernel for 3s. Use --timeout to allow longer silences.\n"
+    },
+    "exec_silence_unlimited_35s": {
+      "argv": ["colab", "--config", "<state_file>", "exec", "-s", "p0-smoke-cpu", "--timeout", "0", "-f", "silent_35s.py"],
+      "exit_code": 0,
+      "stdout": "woke-35s\n"
+    },
+    "install_ok": {
+      "argv": ["colab", "--config", "<state_file>", "install", "-s", "p0-smoke-cpu", "humanize"],
+      "exit_code": 0,
+      "stdout": "[colab] Installing packages on p0-smoke-cpu (preferring uv)...\nInstallation Complete (via uv)!\n"
+    },
+    "download_ok": {
+      "argv": ["colab", "--config", "<state_file>", "download", "-s", "p0-smoke-cpu", "/content/result.txt", "<local_path>"],
+      "exit_code": 0,
+      "stdout": "[colab] Downloaded '/content/result.txt' to '<local_path>'\n"
+    },
+    "download_not_found": {
+      "argv": ["colab", "--config", "<state_file>", "download", "-s", "p0-smoke-cpu", "/content/does-not-exist-p0.bin", "<local_path>"],
+      "exit_code": 1,
+      "stdout": "[colab] Download failed: File or directory not found: /content/does-not-exist-p0.bin\n"
+    },
+    "upload_timeout_32mib": {
+      "argv": ["colab", "--config", "<state_file>", "upload", "-s", "p0-bench-cpu", "<32MiB_file>", "/content/bench_32m.bin"],
+      "exit_code": 1,
+      "stdout": "[colab] Upload failed: ('Connection aborted.', TimeoutError('The write operation timed out'))\n"
+    },
+    "config_dir_error": {
+      "argv": ["colab", "--config", "<directory_path>", "sessions"],
+      "exit_code": 1,
+      "stdout": "IsADirectoryError: [Errno 21] Is a directory: '<directory_path>'\n"
+    }
+  },
+  "state_file_schema_sanitized": {
+    "p0-smoke-cpu": {
+      "name": "p0-smoke-cpu",
+      "token": "<REDACTED>",
+      "url": "<REDACTED>",
+      "endpoint": "m-s-region-example000001",
+      "token_expires_at": "<REDACTED>",
+      "variant": "DEFAULT",
+      "accelerator": "NONE",
+      "machine_shape": "STANDARD",
+      "kernel_id": null,
+      "session_id": null,
+      "last_execution": null,
+      "running": null
+    },
+    "p0-smoke-t4": {
+      "name": "p0-smoke-t4",
+      "token": "<REDACTED>",
+      "url": "<REDACTED>",
+      "endpoint": "gpu-t4-s-region-example000001",
+      "token_expires_at": "<REDACTED>",
+      "variant": "GPU",
+      "accelerator": "T4",
+      "machine_shape": "STANDARD",
+      "kernel_id": null,
+      "session_id": null,
+      "last_execution": null,
+      "running": null
+    }
+  }
+}

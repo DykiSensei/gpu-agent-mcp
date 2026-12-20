@@ -1,0 +1,104 @@
+# google-colab-cli 0.8.1 --help fixture (captured 2026-12-19 UTC on Ubuntu 24.04.5 LTS / Python 3.12.3)
+
+=== colab --help ===
+Usage: colab [OPTIONS] COMMAND [ARGS]...
+Options:
+  -c, --client-oauth-config <str>    Path to client OAuth config JSON file
+  --config <str>                     Path to session state FILE (e.g. ~/.config/colab-cli/sessions.json)
+  --logtostderr                      Log all output to stderr
+  --auth <oauth2|adc>                Authentication strategy [default: oauth2]
+  --public-api / --no-public-api     Use Colab Public API [env var: COLAB_CLI_PUBLIC_API]
+  -h, --help                         Show this message and exit
+
+Commands:
+  download, drivemount, edit, exec, help, install, log, logout, ls, new, pay,
+  readme, repl, restart-kernel, rm, run, sessions, skill, ssh, status, stop,
+  update, upload, url, usage, version
+
+=== colab new --help ===
+Usage: colab new [OPTIONS]
+Options:
+  -s, --session <str>    Session name
+  --tpu <str>            TPU accelerator variant. Supported: V5E1, V6E1.
+  --gpu <str>            GPU accelerator variant. Supported: T4, L4, G4, H100, A100.
+                         If omitted (along with --tpu), a CPU runtime is created.
+  --high-mem             Request a high-RAM machine shape (CPU, T4, A100, etc.).
+                         Requires Colab Pro or Pro+ entitlement. Ignored for L4, v5e1, v6e1.
+
+=== colab sessions --help ===
+Usage: colab sessions [OPTIONS]
+  List all active sessions
+
+=== colab status --help ===
+Usage: colab status [OPTIONS]
+Options:
+  -s, --session <str>    Session name
+
+=== colab stop --help ===
+Usage: colab stop [OPTIONS]
+Options:
+  -s, --session <str>    Session name or endpoint
+  --all                  Stop all active sessions (FORBIDDEN in GPU Agent MCP)
+
+=== colab exec --help ===
+Usage: colab exec [OPTIONS]
+Options:
+  -s, --session <str>        Session name
+  -f, --file <str>           File to execute
+  --output-image <str>       Path to save plot
+  --timeout <float>          Seconds to wait without output before failing (0 for no limit) [default: 30.0]
+  --env <list[str]>          Set an environment variable in the remote kernel as KEY=VALUE (repeatable)
+
+=== colab run --help ===
+Usage: colab run [OPTIONS] {script} [script_args]...
+Options:
+  -s, --session <str>, --tpu <str>, --gpu <str>, --high-mem, --keep, --timeout <float> [default: 30.0], --env <list[str]>
+
+=== colab upload --help ===
+Usage: colab upload [OPTIONS] {local_path} {remote_path}
+Options:
+  -s, --session <str>    Session name
+
+=== colab download --help ===
+Usage: colab download [OPTIONS] {remote_path} {local_path}
+Options:
+  -s, --session <str>    Session name
+
+=== colab install --help ===
+Usage: colab install [OPTIONS] [packages]...
+Options:
+  -s, --session <str>        Session name
+  -r, --requirement <str>    Requirements file
+
+=== colab ls --help ===
+Usage: colab ls [OPTIONS] [path]    [default: content]
+Options:
+  -s, --session <str>    Session name
+
+=== colab rm --help ===
+Usage: colab rm [OPTIONS] {path}
+Options:
+  -s, --session <str>    Session name
+
+=== colab restart-kernel --help ===
+Usage: colab restart-kernel [OPTIONS]
+Options:
+  -s, --session <str>    Session name
+
+=== colab usage --help ===
+Usage: colab usage [OPTIONS]
+  Show account compute-unit usage rate and balance
+
+=== colab auth --help ===
+Usage: colab auth [OPTIONS]
+  Authenticate with Google on the VM (NOT host CLI login)
+Options:
+  -s, --session <str>    Session name
+
+=== colab logout --help ===
+Usage: colab logout [OPTIONS]
+  Sign out by clearing the local OAuth2 token
+
+=== colab version --help ===
+Usage: colab version [OPTIONS]
+  Show the version of the Colab CLI

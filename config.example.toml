@@ -1,0 +1,51 @@
+# GPU Agent MCP 资源策略样例。设计阶段，尚无运行进程加载此文件。
+# 仅所有者修改。全体 Bot 共享每日预算，按指定 IANA 时区的自然日结算。
+[budget]
+daily_cu_limit = 6.0
+timezone = "UTC"
+reserve_cu = 10.0
+sample_interval_s = 60
+rolling_slice_s = 1800
+
+[allocation]
+# 0 表示本地不设限，并发上限交由 Google Colab 动态控制；设为正整数则启用本地硬上限
+max_gpu_sessions = 0
+max_cpu_sessions = 0
+max_in_flight_jobs = 16
+auto_approve = ["T4", "L4"]
+# 异步作业最长 720 分钟（12 小时，对齐 Colab Pro）；交互式会话最长 120 分钟（2 小时）
+max_task_minutes = 720
+max_session_minutes = 120
+
+# 仅适用于 READY 且没有执行、上传、回收或校验活动的交互会话。
+[idle_minutes]
+CPU = 15
+T4 = 5
+L4 = 3
+G4 = 2
+A100 = 1
+H100 = 1
+TPU = 3
+
+# 从首次进入 COLLECTING 计时，覆盖整个清单。重试、重启不重新计时。
+[collection]
+grace_s = 180
+max_s = 600
+
+[watchdog]
+interval_s = 30
+worker_stale_s = 90
+release_check_delay_s = 5
+release_retry_delays_s = [5, 15, 30, 60]
+
+# 训练作业显式选择 google_drive，普通作业兼容 local。
+# P0 验证通过并完成本人授权、项目根目录 ID 绑定后才开启。
+[drive]
+enabled = false
+refresh_margin_s = 300
+root_folder_id = ""
+# 不在这里保存任何凭据。密钥由 VPS 受保护的凭据服务管理。
+
+[checkpoint]
+interval_minutes = 10
+keep_verified = 3
