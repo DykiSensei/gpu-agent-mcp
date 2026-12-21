@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import secrets
 from datetime import timedelta
@@ -10,8 +12,10 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from gpu_agent_mcp.budget.service import BudgetService
-from gpu_agent_mcp.clock import format_rfc3339
+from gpu_agent_mcp.clock import format_rfc3339, parse_rfc3339
 from gpu_agent_mcp.config import SUPPORTED_ACCELERATORS, AppConfig
 from gpu_agent_mcp.errors import AppError, ErrorCode
 from gpu_agent_mcp.files.service import FileService, normalize_relative_path
@@ -21,6 +25,10 @@ from gpu_agent_mcp.security.audit import AuditLogger, redact_text
 from gpu_agent_mcp.security.authz import AuthContext, Authorizer
 from gpu_agent_mcp.security.passkey import APPROVAL_TTL_S, OwnerApprovalService
 from gpu_agent_mcp.storage.db import Database
+
+
+def compute_internal_worker_token(hmac_secret: str) -> str:
+    return hmac.new(hmac_secret.encode("utf-8"), b"internal-worker-rpc-v1", hashlib.sha256).hexdigest()
 
 
 class SessionService:
@@ -33,8 +41,9 @@ class SessionService:
         provider: ColabProvider,
         file_service: FileService,
         budget_service: BudgetService,
-        approval_service: OwnerApprovalService,
+        approval_service: OwnerApprovalService | None = None,
         audit: AuditLogger | None = None,
+        worker_internal_url: str | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -44,6 +53,7 @@ class SessionService:
         self.budget_service = budget_service
         self.approval_service = approval_service
         self.audit = audit or AuditLogger(db)
+        self.worker_internal_url = worker_internal_url.rstrip("/") if worker_internal_url else None
         self._kernel_locks: dict[str, asyncio.Lock] = {}
 
     def _get_kernel_lock(self, session_id: str) -> asyncio.Lock:
@@ -115,7 +125,7 @@ class SessionService:
                     now_iso,
                 ),
             )
-            if needs_approval:
+            if needs_approval and self.approval_service is not None:
                 ap = self.approval_service.create_approval(
                     kind="session",
                     target_id=session_id,
@@ -338,7 +348,69 @@ class SessionService:
             return resp
 
         job_id = resp["job_id"]
+        if self.worker_internal_url:
+            return await self._call_worker_internal(
+                f"/internal/sessions/{session_id}/execute",
+                {"job_id": job_id, "code": code, "outputs": norm_outputs, "timeout_s": timeout_s or 300},
+                timeout_s=float(timeout_s or 300) + 60.0,
+            )
+        return await self.run_session_exec(
+            session_id=session_id, job_id=job_id, code=code, outputs=norm_outputs, timeout_s=timeout_s or 300
+        )
+
+    async def _call_worker_internal(
+        self, path: str, payload: dict[str, Any], *, timeout_s: float = 120.0
+    ) -> dict[str, Any]:
+        assert self.worker_internal_url is not None
+        token = compute_internal_worker_token(self.config.security.key_hmac_secret)
+        try:
+            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                r = await client.post(
+                    f"{self.worker_internal_url}{path}",
+                    json=payload,
+                    headers={"X-Internal-Secret": token},
+                )
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.RESOURCE_UNAVAILABLE,
+                f"Worker internal RPC failed: {exc}",
+                http_status=503,
+                retryable=True,
+            ) from exc
+        if r.status_code >= 400:
+            try:
+                err_body = r.json().get("error") or {}
+            except Exception:
+                err_body = {}
+            raise AppError(
+                str(err_body.get("code") or ErrorCode.RESOURCE_UNAVAILABLE),
+                str(err_body.get("message") or f"Worker RPC error ({r.status_code})"),
+                http_status=r.status_code,
+                retryable=bool(err_body.get("retryable", False)),
+            )
+        return dict(r.json())
+
+    async def run_session_exec(
+        self,
+        *,
+        session_id: str,
+        job_id: str,
+        code: str,
+        outputs: list[str] | None = None,
+        timeout_s: int = 300,
+    ) -> dict[str, Any]:
+        norm_outputs = list(outputs or [])
         async with self._get_kernel_lock(session_id):
+            with self.db.read_conn() as conn:
+                sess_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                job_row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if sess_row is None or sess_row["state"] not in ("READY", "BUSY") or not sess_row["colab_name"]:
+                raise AppError(
+                    ErrorCode.CONFLICT,
+                    f"Session {session_id} is not ready for execution",
+                    http_status=409,
+                )
+            sess = dict(sess_row)
             now_iso = self.db.clock.now_iso()
             with self.db.transaction() as conn:
                 conn.execute(
@@ -351,7 +423,10 @@ class SessionService:
                 )
 
             tmp_script = self.config.paths.files_dir / "staging" / f"{job_id}_cell.py"
+            tmp_script.parent.mkdir(parents=True, exist_ok=True)
             tmp_script.write_text(code, encoding="utf-8")
+            exec_err: AppError | None = None
+            res = None
             try:
                 res = await self.provider.exec_file(
                     name=sess["colab_name"],
@@ -359,13 +434,68 @@ class SessionService:
                     config_file=self._session_config_file(session_id),
                     silence_timeout_s=0.0,
                 )
+            except AppError as exc:
+                exec_err = exc
             finally:
                 tmp_script.unlink(missing_ok=True)
+
+            art_state = "NONE"
+            missing_outputs: list[str] = []
+            if res is not None and norm_outputs and job_row is not None:
+                verified = 0
+                for idx, rel_out in enumerate(norm_outputs):
+                    part_path = self.config.paths.files_dir / "staging" / f"{job_id}_cell_out_{idx}.part"
+                    try:
+                        await self.provider.download_file(
+                            name=sess["colab_name"],
+                            remote_path=f"/content/{rel_out}",
+                            local_path=part_path,
+                            config_file=self._session_config_file(session_id),
+                        )
+                        self.file_service.publish_local_artifact(
+                            workspace_id=job_row["workspace_id"],
+                            owner_principal_id=job_row["owner_principal_id"],
+                            job_id=job_id,
+                            logical_path=rel_out,
+                            staged_part_path=part_path,
+                        )
+                        verified += 1
+                    except AppError:
+                        part_path.unlink(missing_ok=True)
+                        missing_outputs.append(rel_out)
+                art_state = "VERIFIED" if not missing_outputs else ("PARTIAL" if verified else "FAILED")
 
             fin = self.db.clock.now()
             fin_iso = format_rfc3339(fin)
             idle_dl = format_rfc3339(fin + timedelta(seconds=int(sess["idle_timeout_s"])))
-            final_state = "SUCCEEDED" if res.exit_code == 0 else "FAILED"
+
+            if exec_err is not None:
+                final_state = "RUNTIME_LOST" if exec_err.code == ErrorCode.RUNTIME_LOST else "FAILED"
+                sess_next = "LOST" if exec_err.code == ErrorCode.RUNTIME_LOST else "READY"
+                err_json = json.dumps({"code": exec_err.code, "message": exec_err.message})
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET state = ?, stage = ?, execution_state = ?, artifact_state = ?,
+                            cleanup_state = 'RETAINED', error_json = ?, finished_at = ?, updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (final_state, final_state, final_state, art_state, err_json, fin_iso, fin_iso, job_id),
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET state = ?, idle_since = ?, idle_deadline = ?, updated_at = ? WHERE session_id = ?",
+                        (sess_next, fin_iso if sess_next == "READY" else None, idle_dl if sess_next == "READY" else None, fin_iso, session_id),
+                    )
+                return {"job_id": job_id, "state": final_state, "cleanup_state": "RETAINED"}
+
+            assert res is not None
+            final_state = "SUCCEEDED" if (res.exit_code == 0 and not missing_outputs) else "FAILED"
+            err_obj = (
+                {"code": ErrorCode.OUTPUT_MISSING, "message": f"Missing outputs: {missing_outputs}"}
+                if (res.exit_code == 0 and missing_outputs)
+                else None
+            )
             with self.db.transaction() as conn:
                 if res.stdout or res.stderr:
                     conn.execute(
@@ -376,10 +506,21 @@ class SessionService:
                     """
                     UPDATE jobs
                     SET state = ?, stage = ?, execution_state = ?, exit_code = ?,
-                        cleanup_state = 'RETAINED', finished_at = ?, updated_at = ?
+                        artifact_state = ?, cleanup_state = 'RETAINED', error_json = ?,
+                        finished_at = ?, updated_at = ?
                     WHERE job_id = ?
                     """,
-                    (final_state, final_state, final_state, res.exit_code, fin_iso, fin_iso, job_id),
+                    (
+                        final_state,
+                        final_state,
+                        "SUCCEEDED" if res.exit_code == 0 else "FAILED",
+                        res.exit_code,
+                        art_state,
+                        json.dumps(err_obj) if err_obj else None,
+                        fin_iso,
+                        fin_iso,
+                        job_id,
+                    ),
                 )
                 conn.execute(
                     "UPDATE sessions SET state = 'READY', idle_since = ?, idle_deadline = ?, updated_at = ? WHERE session_id = ?",
@@ -437,10 +578,36 @@ class SessionService:
             return resp
 
         job_id = resp["job_id"]
+        if self.worker_internal_url:
+            return await self._call_worker_internal(
+                f"/internal/sessions/{session_id}/install",
+                {"job_id": job_id, "packages": clean_pkgs},
+                timeout_s=360.0,
+            )
+        return await self.run_session_install(session_id=session_id, job_id=job_id, packages=clean_pkgs)
+
+    async def run_session_install(
+        self, *, session_id: str, job_id: str, packages: list[str]
+    ) -> dict[str, Any]:
         async with self._get_kernel_lock(session_id):
+            with self.db.read_conn() as conn:
+                sess_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if sess_row is None or sess_row["state"] not in ("READY", "BUSY") or not sess_row["colab_name"]:
+                raise AppError(ErrorCode.CONFLICT, f"Session {session_id} is not ready", http_status=409)
+            sess = dict(sess_row)
+            now_iso = self.db.clock.now_iso()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE sessions SET state = 'BUSY', idle_since = NULL, idle_deadline = NULL, updated_at = ? WHERE session_id = ?",
+                    (now_iso, session_id),
+                )
+                conn.execute(
+                    "UPDATE jobs SET state = 'RUNNING', stage = 'RUNNING', started_at = ?, updated_at = ? WHERE job_id = ?",
+                    (now_iso, now_iso, job_id),
+                )
             res = await self.provider.install_packages(
                 name=sess["colab_name"],
-                packages=clean_pkgs,
+                packages=packages,
                 config_file=self._session_config_file(session_id),
             )
             fin = self.db.clock.now()
@@ -448,6 +615,11 @@ class SessionService:
             idle_dl = format_rfc3339(fin + timedelta(seconds=int(sess["idle_timeout_s"])))
             final_state = "SUCCEEDED" if res.exit_code == 0 else "FAILED"
             with self.db.transaction() as conn:
+                if res.stdout or res.stderr:
+                    conn.execute(
+                        "INSERT INTO log_chunks(job_id, byte_offset, text, created_at) VALUES (?, 0, ?, ?)",
+                        (job_id, redact_text(res.stdout + res.stderr), fin_iso),
+                    )
                 conn.execute(
                     """
                     UPDATE jobs
@@ -499,32 +671,62 @@ class SessionService:
         if replayed or resp["cleanup_state"] == "NOT_ALLOCATED":
             return resp
 
-        target = sess["colab_name"] or sess["endpoint_id"]
-        if target:
+        if self.worker_internal_url:
             try:
-                await self.provider.stop_session(
-                    name_or_endpoint=target, config_file=self._session_config_file(session_id)
+                return await self._call_worker_internal(
+                    f"/internal/sessions/{session_id}/stop", {}, timeout_s=60.0
                 )
-                active_remote = await self.provider.sessions()
-                still_alive = any(
-                    (sess["endpoint_id"] and rs.endpoint == sess["endpoint_id"])
-                    or (sess["colab_name"] and rs.name == sess["colab_name"])
-                    for rs in active_remote
-                )
-                now_iso = self.db.clock.now_iso()
-                if not still_alive:
-                    with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE sessions SET state = 'RELEASED', cleanup_state = 'RELEASED', slot_active = 0, released_at = ?, updated_at = ? WHERE session_id = ?",
-                            (now_iso, now_iso, session_id),
-                        )
-                    return {"session_id": session_id, "cleanup_state": "RELEASED"}
             except AppError:
-                pass
+                # Session is already marked RELEASING in DB -> Watchdog will finish cleanup safely
+                return {"session_id": session_id, "cleanup_state": "PENDING"}
+        return await self.run_session_stop(session_id=session_id)
+
+    async def run_session_stop(self, *, session_id: str) -> dict[str, Any]:
+        with self.db.read_conn() as conn:
+            srow = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        if srow is None:
+            raise AppError(ErrorCode.NOT_FOUND, "Session not found", http_status=404)
+        sess = dict(srow)
+        target = sess["colab_name"] or sess["endpoint_id"]
+        if not target:
+            now_iso = self.db.clock.now_iso()
             with self.db.transaction() as conn:
                 conn.execute(
-                    "UPDATE sessions SET cleanup_state = 'CLEANUP_FAILED', updated_at = ? WHERE session_id = ?",
-                    (self.db.clock.now_iso(), session_id),
+                    "UPDATE sessions SET state = 'RELEASED', cleanup_state = 'NOT_ALLOCATED', slot_active = 0, released_at = ?, updated_at = ? WHERE session_id = ?",
+                    (now_iso, now_iso, session_id),
                 )
-            return {"session_id": session_id, "cleanup_state": "CLEANUP_FAILED"}
-        return resp
+            if int(sess["is_gpu_slot"]) == 1:
+                self.budget_service.settle_reservation(target_id=session_id, actual_used_cu=Decimal("0"))
+            return {"session_id": session_id, "cleanup_state": "NOT_ALLOCATED"}
+
+        try:
+            await self.provider.stop_session(
+                name_or_endpoint=target, config_file=self._session_config_file(session_id)
+            )
+            active_remote = await self.provider.sessions()
+            still_alive = any(
+                (sess["endpoint_id"] and rs.endpoint == sess["endpoint_id"])
+                or (sess["colab_name"] and rs.name == sess["colab_name"])
+                for rs in active_remote
+            )
+            now_iso = self.db.clock.now_iso()
+            if not still_alive:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET state = 'RELEASED', cleanup_state = 'RELEASED', slot_active = 0, released_at = ?, updated_at = ? WHERE session_id = ?",
+                        (now_iso, now_iso, session_id),
+                    )
+                if int(sess["is_gpu_slot"]) == 1:
+                    elapsed_s = max(1, int((self.db.clock.now() - parse_rfc3339(sess["created_at"])).total_seconds()))
+                    acc = sess["actual_accelerator"] or sess["requested_accelerator"]
+                    est = self.budget_service.estimate_cu(acc, elapsed_s)
+                    self.budget_service.settle_reservation(target_id=session_id, actual_used_cu=est)
+                return {"session_id": session_id, "cleanup_state": "RELEASED"}
+        except AppError:
+            pass
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE sessions SET cleanup_state = 'CLEANUP_FAILED', updated_at = ? WHERE session_id = ?",
+                (self.db.clock.now_iso(), session_id),
+            )
+        return {"session_id": session_id, "cleanup_state": "CLEANUP_FAILED"}

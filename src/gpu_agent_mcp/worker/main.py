@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Header, Request
@@ -22,6 +23,7 @@ from gpu_agent_mcp.providers.drive.client import RestDriveVerifier
 from gpu_agent_mcp.providers.drive.credentials import DriveCredentialService
 from gpu_agent_mcp.security.audit import AuditLogger
 from gpu_agent_mcp.security.authz import Authorizer
+from gpu_agent_mcp.sessions.service import SessionService, compute_internal_worker_token
 from gpu_agent_mcp.storage.db import Database
 from gpu_agent_mcp.worker.scheduler import JobWorker
 
@@ -29,9 +31,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("gpu_agent_mcp.worker")
 
 
-def _build_internal_broker_app(drive_creds: DriveCredentialService) -> FastAPI:
-    """Private internal-network-only Drive token broker (never exposed to host or internet)."""
-    broker = FastAPI(title="GPU Agent Internal Drive Broker", docs_url=None, redoc_url=None, openapi_url=None)
+def _build_internal_broker_app(
+    drive_creds: DriveCredentialService,
+    session_service: SessionService | None = None,
+    internal_secret: str = "",
+) -> FastAPI:
+    """Private internal-network-only Drive token broker & interactive session RPC (never exposed to host or internet)."""
+    broker = FastAPI(title="GPU Agent Internal Worker RPC", docs_url=None, redoc_url=None, openapi_url=None)
+    expected_token = compute_internal_worker_token(internal_secret) if internal_secret else ""
+
+    def _check_internal(x_internal_secret: str) -> None:
+        if expected_token and x_internal_secret != expected_token:
+            raise AppError("FORBIDDEN", "Invalid internal worker RPC secret", http_status=403)
 
     @broker.post("/internal/drive-token")
     async def exchange_drive_token(
@@ -49,6 +60,62 @@ def _build_internal_broker_app(drive_creds: DriveCredentialService) -> FastAPI:
             return JSONResponse(res, headers={"Cache-Control": "no-store"})
         except AppError as exc:
             return JSONResponse(exc.to_payload("drive-broker"), status_code=exc.http_status)
+
+    @broker.post("/internal/sessions/{session_id}/execute")
+    async def internal_session_execute(
+        session_id: str,
+        request: Request,
+        x_internal_secret: str = Header("", alias="X-Internal-Secret"),
+    ) -> JSONResponse:
+        try:
+            _check_internal(x_internal_secret)
+            if session_service is None:
+                raise AppError("RESOURCE_UNAVAILABLE", "Session service unavailable", http_status=503)
+            body = await request.json()
+            res = await session_service.run_session_exec(
+                session_id=session_id,
+                job_id=str(body["job_id"]),
+                code=str(body["code"]),
+                outputs=list(body.get("outputs") or []),
+                timeout_s=int(body.get("timeout_s") or 300),
+            )
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+        except AppError as exc:
+            return JSONResponse(exc.to_payload("worker-session"), status_code=exc.http_status)
+
+    @broker.post("/internal/sessions/{session_id}/install")
+    async def internal_session_install(
+        session_id: str,
+        request: Request,
+        x_internal_secret: str = Header("", alias="X-Internal-Secret"),
+    ) -> JSONResponse:
+        try:
+            _check_internal(x_internal_secret)
+            if session_service is None:
+                raise AppError("RESOURCE_UNAVAILABLE", "Session service unavailable", http_status=503)
+            body = await request.json()
+            res = await session_service.run_session_install(
+                session_id=session_id,
+                job_id=str(body["job_id"]),
+                packages=list(body.get("packages") or []),
+            )
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+        except AppError as exc:
+            return JSONResponse(exc.to_payload("worker-session"), status_code=exc.http_status)
+
+    @broker.post("/internal/sessions/{session_id}/stop")
+    async def internal_session_stop(
+        session_id: str,
+        x_internal_secret: str = Header("", alias="X-Internal-Secret"),
+    ) -> JSONResponse:
+        try:
+            _check_internal(x_internal_secret)
+            if session_service is None:
+                raise AppError("RESOURCE_UNAVAILABLE", "Session service unavailable", http_status=503)
+            res = await session_service.run_session_stop(session_id=session_id)
+            return JSONResponse(res, headers={"Cache-Control": "no-store"})
+        except AppError as exc:
+            return JSONResponse(exc.to_payload("worker-session"), status_code=exc.http_status)
 
     return broker
 
@@ -74,6 +141,16 @@ async def run_worker_loop(cfg: AppConfig) -> None:
         audit=audit,
     )
     drive_verifier = RestDriveVerifier(drive_creds)
+    session_service = SessionService(
+        config=cfg,
+        db=db,
+        authorizer=authorizer,
+        provider=provider,
+        file_service=file_service,
+        budget_service=budget_service,
+        approval_service=None,
+        audit=audit,
+    )
     worker = JobWorker(
         config=cfg,
         db=db,
@@ -110,7 +187,11 @@ async def run_worker_loop(cfg: AppConfig) -> None:
     broker_task: asyncio.Task[None] | None = None
     if broker_port > 0:
         broker_cfg = uvicorn.Config(
-            _build_internal_broker_app(drive_creds),
+            _build_internal_broker_app(
+                drive_creds,
+                session_service=session_service,
+                internal_secret=cfg.security.key_hmac_secret,
+            ),
             host="0.0.0.0",
             port=broker_port,
             access_log=False,
@@ -118,7 +199,7 @@ async def run_worker_loop(cfg: AppConfig) -> None:
         )
         broker_server = uvicorn.Server(broker_cfg)
         broker_task = asyncio.create_task(broker_server.serve())
-        logger.info("Internal Drive token broker listening on 0.0.0.0:%s", broker_port)
+        logger.info("Internal Drive token broker & session RPC listening on 0.0.0.0:%s", broker_port)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -163,6 +244,31 @@ async def run_worker_loop(cfg: AppConfig) -> None:
     keepalive_task = asyncio.create_task(_lease_keepalive_loop())
     max_in_flight = int(cfg.policy.allocation.max_in_flight_jobs)
     active_tasks: dict[str, asyncio.Task[str]] = {}
+    session_tasks: dict[str, asyncio.Task[Any]] = {}
+    session_retry_after: dict[str, float] = {}
+
+    async def _provision_interactive_session(sid: str) -> None:
+        try:
+            res = await session_service.provision_session(sid)
+            logger.info("Provisioned interactive session %s -> %s (%s)", sid, res["state"], res.get("actual_accelerator"))
+            session_retry_after.pop(sid, None)
+        except AppError as exc:
+            if exc.retryable:
+                session_retry_after[sid] = loop.time() + 15.0
+                logger.info("Interactive session %s provisioning deferred (%s): %s", sid, exc.code, exc.message)
+            else:
+                logger.warning("Interactive session %s provisioning failed (%s): %s", sid, exc.code, exc.message)
+                now_iso = db.clock.now_iso()
+                with db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET state = 'FAILED', cleanup_state = 'NOT_ALLOCATED', slot_active = 0, released_at = ?, updated_at = ? WHERE session_id = ? AND state = 'REQUESTED'",
+                        (now_iso, now_iso, sid),
+                    )
+                session_retry_after.pop(sid, None)
+        except Exception as exc:
+            session_retry_after[sid] = loop.time() + 15.0
+            logger.warning("Interactive session %s unexpected provisioning error: %s", sid, exc)
+
     try:
         while not stop_event.is_set():
             if not reconciled:
@@ -180,7 +286,7 @@ async def run_worker_loop(cfg: AppConfig) -> None:
                         pass
                     continue
 
-            # Reap completed concurrent job tasks and refresh usage immediately
+            # Reap completed concurrent job tasks and interactive session provisioning tasks
             finished_any = False
             for jid, task in list(active_tasks.items()):
                 if task.done():
@@ -190,6 +296,14 @@ async def run_worker_loop(cfg: AppConfig) -> None:
                         task.result()
                     except Exception as exc:
                         logger.exception("Concurrent job task %s raised unexpected error: %s", jid, exc)
+            for sid, stask in list(session_tasks.items()):
+                if stask.done():
+                    del session_tasks[sid]
+                    finished_any = True
+                    try:
+                        stask.result()
+                    except Exception as exc:
+                        logger.exception("Interactive session task %s raised unexpected error: %s", sid, exc)
             if finished_any:
                 await _sample_usage()
                 last_sample_mono = loop.time()
@@ -205,9 +319,36 @@ async def run_worker_loop(cfg: AppConfig) -> None:
                 await _sample_usage()
                 last_sample_mono = loop.time()
 
-            # Dispatch all runnable queued jobs concurrently (CPU & GPU decoupled; Google enforces upstream caps)
+            # Dispatch REQUESTED interactive sessions concurrently!
             dispatched = 0
-            while len(active_tasks) < max_in_flight:
+            now_mono = loop.time()
+            with db.read_conn() as conn:
+                req_sessions = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT session_id, requested_accelerator FROM sessions WHERE state = 'REQUESTED' ORDER BY created_at ASC"
+                    ).fetchall()
+                ]
+            for rs in req_sessions:
+                sid = rs["session_id"]
+                if sid in session_tasks:
+                    continue
+                if session_retry_after.get(sid, 0.0) > now_mono:
+                    continue
+                if len(active_tasks) + len(session_tasks) >= max_in_flight:
+                    break
+                session_tasks[sid] = asyncio.create_task(_provision_interactive_session(sid))
+                dispatched += 1
+                logger.info(
+                    "Dispatched interactive session %s (%s, in_flight=%d/%d)",
+                    sid,
+                    rs["requested_accelerator"],
+                    len(active_tasks) + len(session_tasks),
+                    max_in_flight,
+                )
+
+            # Dispatch all runnable queued standalone jobs concurrently (CPU & GPU decoupled; Google enforces upstream caps)
+            while len(active_tasks) + len(session_tasks) < max_in_flight:
                 claimed = worker.claim_next_queued_job()
                 if claimed is None:
                     break
@@ -218,16 +359,16 @@ async def run_worker_loop(cfg: AppConfig) -> None:
                     "Dispatched job %s (%s, in_flight=%d/%d)",
                     cjid,
                     claimed["requested_accelerator"],
-                    len(active_tasks),
+                    len(active_tasks) + len(session_tasks),
                     max_in_flight,
                 )
 
             if dispatched > 0:
                 continue
 
-            if active_tasks:
+            if active_tasks or session_tasks:
                 stop_waiter = asyncio.create_task(stop_event.wait())
-                wait_set: set[asyncio.Task[object]] = {*active_tasks.values(), stop_waiter}
+                wait_set: set[asyncio.Task[object]] = {*active_tasks.values(), *session_tasks.values(), stop_waiter}
                 try:
                     await asyncio.wait(wait_set, timeout=poll_s, return_when=asyncio.FIRST_COMPLETED)
                 finally:
@@ -243,10 +384,10 @@ async def run_worker_loop(cfg: AppConfig) -> None:
                 except asyncio.TimeoutError:
                     pass
     finally:
-        for task in active_tasks.values():
+        for task in (*active_tasks.values(), *session_tasks.values()):
             task.cancel()
-        if active_tasks:
-            await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+        if active_tasks or session_tasks:
+            await asyncio.gather(*active_tasks.values(), *session_tasks.values(), return_exceptions=True)
         keepalive_task.cancel()
         try:
             await keepalive_task

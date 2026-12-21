@@ -111,6 +111,18 @@ def create_app(
         approval_service=approval_service,
         audit=audit,
     )
+    worker_internal_url: str | None = None
+    if os.environ.get("GPU_AGENT_USAGE_FROM_DB", "").lower() == "true":
+        explicit_url = os.environ.get("GPU_AGENT_WORKER_INTERNAL_URL", "").strip()
+        if explicit_url:
+            worker_internal_url = explicit_url.rstrip("/")
+        else:
+            broker_up = os.environ.get("GPU_AGENT_DRIVE_BROKER_UPSTREAM", "").strip()
+            if broker_up:
+                parsed_b = urlparse(broker_up)
+                if parsed_b.scheme and parsed_b.netloc:
+                    worker_internal_url = f"{parsed_b.scheme}://{parsed_b.netloc}"
+
     session_service = SessionService(
         config=config,
         db=database,
@@ -120,6 +132,7 @@ def create_app(
         budget_service=budget_service,
         approval_service=approval_service,
         audit=audit,
+        worker_internal_url=worker_internal_url,
     )
     query_service = QueryService(
         config=config,

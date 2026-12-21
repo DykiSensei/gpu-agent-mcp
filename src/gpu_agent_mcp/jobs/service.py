@@ -206,22 +206,56 @@ class JobService:
             if "file_id" in item and item["file_id"]:
                 fid = str(item["file_id"])
                 f_rec = self.authorizer.check_file_access(auth, fid)
-                if int(f_rec["size_bytes"]) > self.config.limits.max_local_file_bytes:
-                    raise AppError(
-                        ErrorCode.INVALID_INPUT,
-                        f"Input file {fid} exceeds local channel size limit",
-                        http_status=400,
+                if f_rec.get("storage_backend") == "google_drive":
+                    if storage_backend != "google_drive":
+                        raise AppError(
+                            ErrorCode.INVALID_INPUT,
+                            f"Drive-backed input file {fid} requires storage_backend='google_drive'",
+                            http_status=400,
+                        )
+                    rec_drive_id = str(f_rec.get("drive_file_id") or "").strip()
+                    if not rec_drive_id:
+                        raise AppError(
+                            ErrorCode.NOT_FOUND,
+                            f"Drive-backed input file {fid} has no drive_file_id",
+                            http_status=404,
+                        )
+                    if item.get("drive_file_id") and str(item["drive_file_id"]) != rec_drive_id:
+                        raise AppError(
+                            ErrorCode.INVALID_INPUT,
+                            f"Input file_id {fid} does not match provided drive_file_id",
+                            http_status=400,
+                        )
+                    rev_id = item.get("revision_id") or f_rec.get("drive_revision_id")
+                    sha = item.get("sha256") or f_rec.get("sha256")
+                    local_file_ids.append((fid, rel_path))
+                    norm_inputs.append(
+                        {
+                            "source": "google_drive",
+                            "file_id": fid,
+                            "drive_file_id": rec_drive_id,
+                            "revision_id": str(rev_id) if rev_id else None,
+                            "sha256": str(sha) if sha else None,
+                            "path": rel_path,
+                        }
                     )
-                local_file_ids.append((fid, rel_path))
-                norm_inputs.append(
-                    {
-                        "source": "local",
-                        "file_id": fid,
-                        "path": rel_path,
-                        "size": int(f_rec["size_bytes"]),
-                        "sha256": f_rec["sha256"],
-                    }
-                )
+                else:
+                    if int(f_rec["size_bytes"]) > self.config.limits.max_local_file_bytes:
+                        raise AppError(
+                            ErrorCode.INVALID_INPUT,
+                            f"Input file {fid} exceeds local channel size limit",
+                            http_status=400,
+                        )
+                    local_file_ids.append((fid, rel_path))
+                    norm_inputs.append(
+                        {
+                            "source": "local",
+                            "file_id": fid,
+                            "path": rel_path,
+                            "size": int(f_rec["size_bytes"]),
+                            "sha256": f_rec["sha256"],
+                        }
+                    )
             elif "drive_file_id" in item and item["drive_file_id"]:
                 if storage_backend != "google_drive":
                     raise AppError(

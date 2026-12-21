@@ -436,3 +436,178 @@ async def test_watchdog_reconciles_unknown_session_and_cascades_to_job_and_budge
     assert info["cleanup_state"] == "RELEASED"
     u = await app.state.query_service.get_usage(ctx)
     assert u["daily_budget"]["reserved_cu"] == 0.0
+
+
+async def test_drive_backed_large_file_id_input_bypasses_local_size_cap(
+    tmp_path, fake_clock: FakeClock
+) -> None:
+    from gpu_agent_mcp.config import DriveConfig
+    from gpu_agent_mcp.providers.drive.client import DriveFileMetadata, FakeDriveVerifier
+
+    cfg = _make_cfg(tmp_path, daily_cu_limit=30.0)
+    cfg.policy.drive = DriveConfig(enabled=True, root_folder_id="drv_root_01")
+    provider = FakeColabProvider(clock=fake_clock)
+    verifier = FakeDriveVerifier()
+    sha = "a" * 64
+    verifier.put(
+        DriveFileMetadata(
+            file_id="drv_sdxl_vae_167m",
+            name="sdxl_vae.safetensors",
+            size_bytes=167 * 1024 * 1024,
+            sha256=sha,
+            head_revision_id="rev_vae_1",
+            parents=["drv_root_01"],
+            trashed=False,
+        )
+    )
+    app = create_app(cfg, provider=provider, drive_verifier=verifier, clock=fake_clock, host_free_floor_bytes=0)
+    worker = app.state.worker
+    worker.release_check_delay_s = 0.0
+
+    bot = app.state.identity.create_principal(name="drive_coldread_bot")
+    ctx = app.state.identity.authenticate_api_key(
+        app.state.identity.create_api_key(principal_id=bot["principal_id"])["api_key"]
+    )
+    ws_id = bot["private_workspace_id"]
+    wf = app.state.file_service.write_text_file(
+        ctx, workspace_id=ws_id, path="run.py", text="print('ok')\n", request_id="wf-vae-run"
+    )
+    prev = app.state.job_service.submit_job(
+        ctx,
+        workspace_id=ws_id,
+        request_id="j-vae-prev",
+        accelerator="CPU",
+        storage_backend="google_drive",
+        inputs=[{"file_id": wf["file_id"], "path": "run.py"}],
+        entrypoint="run.py",
+    )
+    # Publish a 167 MiB Drive artifact into files table (simulating output of previous job)
+    pub = app.state.file_service.publish_drive_artifact(
+        workspace_id=ws_id,
+        owner_principal_id=bot["principal_id"],
+        job_id=prev["job_id"],
+        logical_path="weights/sdxl_vae.safetensors",
+        drive_file_id="drv_sdxl_vae_167m",
+        drive_revision_id="rev_vae_1",
+        size_bytes=167 * 1024 * 1024,
+        sha256=sha,
+    )
+    drive_file_rec_id = pub["file_id"]
+
+    # Passing Drive-backed file_id with local backend must clearly tell caller to use google_drive
+    with pytest.raises(AppError) as exc_local:
+        app.state.job_service.submit_job(
+            ctx,
+            workspace_id=ws_id,
+            request_id="j-vae-local-err",
+            accelerator="CPU",
+            storage_backend="local",
+            inputs=[
+                {"file_id": wf["file_id"], "path": "run.py"},
+                {"file_id": drive_file_rec_id, "path": "weights/sdxl_vae.safetensors"},
+            ],
+            entrypoint="run.py",
+        )
+    assert exc_local.value.code == ErrorCode.INVALID_INPUT
+
+    # Passing Drive-backed 167 MiB file_id with storage_backend='google_drive' must bypass 16 MiB local cap!
+    sub = app.state.job_service.submit_job(
+        ctx,
+        workspace_id=ws_id,
+        request_id="j-vae-drive-ok",
+        accelerator="CPU",
+        storage_backend="google_drive",
+        inputs=[
+            {"file_id": wf["file_id"], "path": "run.py"},
+            {"file_id": drive_file_rec_id, "path": "weights/sdxl_vae.safetensors"},
+        ],
+        entrypoint="run.py",
+    )
+    jid = sub["job_id"]
+    with app.state.db.read_conn() as conn:
+        manifest = json.loads(
+            conn.execute("SELECT input_manifest_json FROM jobs WHERE job_id = ?", (jid,)).fetchone()[0]
+        )
+    vae_entry = next(m for m in manifest if m["path"] == "weights/sdxl_vae.safetensors")
+    assert vae_entry["source"] == "google_drive"
+    assert vae_entry["drive_file_id"] == "drv_sdxl_vae_167m"
+    assert vae_entry["revision_id"] == "rev_vae_1"
+    assert vae_entry["sha256"] == sha
+
+    await worker.process_next_job()
+    assert app.state.query_service.get_job(ctx, job_id=jid)["state"] == "SUCCEEDED"
+
+
+async def test_interactive_session_worker_rpc_and_scheduler_isolation(
+    tmp_path, fake_clock: FakeClock
+) -> None:
+    import httpx
+
+    from gpu_agent_mcp.sessions.service import compute_internal_worker_token
+    from gpu_agent_mcp.worker.main import _build_internal_broker_app
+
+    cfg = _make_cfg(tmp_path, daily_cu_limit=30.0)
+    provider = FakeColabProvider(clock=fake_clock)
+    app = create_app(cfg, provider=provider, clock=fake_clock, host_free_floor_bytes=0)
+
+    bot = app.state.identity.create_principal(name="sess_rpc_bot")
+    ctx = app.state.identity.authenticate_api_key(
+        app.state.identity.create_api_key(principal_id=bot["principal_id"])["api_key"]
+    )
+    ws_id = bot["private_workspace_id"]
+
+    created = app.state.session_service.create_session(
+        ctx, workspace_id=ws_id, accelerator="CPU", request_id="sess-rpc-1"
+    )
+    sid = created["session_id"]
+    assert created["state"] == "REQUESTED"
+
+    # Worker provisions REQUESTED session
+    prov = await app.state.session_service.provision_session(sid)
+    assert prov["state"] == "READY"
+
+    # Verify standalone job scheduler never claims interactive subjobs (session_id IS NOT NULL)
+    now_iso = app.state.db.clock.now_iso()
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs(
+                job_id, workspace_id, owner_principal_id, session_id, storage_backend,
+                requested_accelerator, state, stage, execution_state, artifact_state, cleanup_state,
+                created_at, updated_at
+            ) VALUES ('job_inter_1', ?, ?, ?, 'local', 'CPU', 'QUEUED', 'QUEUED', 'PENDING', 'NONE', 'RETAINED', ?, ?)
+            """,
+            (ws_id, bot["principal_id"], sid, now_iso, now_iso),
+        )
+    assert app.state.worker.claim_next_queued_job() is None
+
+    # Verify internal worker RPC endpoints authenticate via X-Internal-Secret and execute/stop cleanly
+    broker_app = _build_internal_broker_app(
+        app.state.drive_creds,
+        session_service=app.state.session_service,
+        internal_secret=cfg.security.key_hmac_secret,
+    )
+    tok = compute_internal_worker_token(cfg.security.key_hmac_secret)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broker_app), base_url="http://worker") as client:
+        r_bad = await client.post(
+            f"/internal/sessions/{sid}/execute",
+            json={"job_id": "job_inter_1", "code": "print('hi')"},
+            headers={"X-Internal-Secret": "wrong"},
+        )
+        assert r_bad.status_code == 403
+
+        r_ok = await client.post(
+            f"/internal/sessions/{sid}/execute",
+            json={"job_id": "job_inter_1", "code": "print('hi')"},
+            headers={"X-Internal-Secret": tok},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["state"] == "SUCCEEDED"
+
+        r_stop = await client.post(
+            f"/internal/sessions/{sid}/stop",
+            json={},
+            headers={"X-Internal-Secret": tok},
+        )
+        assert r_stop.status_code == 200
+        assert r_stop.json()["cleanup_state"] == "RELEASED"

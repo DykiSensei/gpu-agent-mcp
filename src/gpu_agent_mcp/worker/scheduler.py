@@ -582,12 +582,12 @@ class JobWorker:
         return by_bot[chosen_bot][0]
 
     def pick_next_queued_job(self) -> dict[str, Any] | None:
-        """Round-robin fairly across principals, FIFO within the same principal."""
+        """Round-robin fairly across principals, FIFO within the same principal (standalone jobs only)."""
         with self.db.read_conn() as conn:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM jobs WHERE state = 'QUEUED' ORDER BY created_at ASC, job_id ASC"
+                    "SELECT * FROM jobs WHERE state = 'QUEUED' AND session_id IS NULL ORDER BY created_at ASC, job_id ASC"
                 ).fetchall()
             ]
         return self._select_fair_job(rows)
@@ -622,7 +622,7 @@ class JobWorker:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM jobs WHERE state = 'QUEUED' ORDER BY created_at ASC, job_id ASC"
+                    "SELECT * FROM jobs WHERE state = 'QUEUED' AND session_id IS NULL ORDER BY created_at ASC, job_id ASC"
                 ).fetchall()
             ]
             eligible = [
