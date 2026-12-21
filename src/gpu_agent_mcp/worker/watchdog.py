@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -129,6 +130,71 @@ class WatchdogService:
                 (f"rel_{secrets.token_hex(6)}", session_id, endpoint_id, attempt_no, outcome, detail, self.db.clock.now_iso()),
             )
 
+    def _release_reservation_in_conn(self, conn: Any, target_id: str, now_iso: str) -> bool:
+        """Settle any lingering ACTIVE budget reservation to 0 CU when a session/job is verified released."""
+        bres = conn.execute(
+            "SELECT reservation_id, budget_date, amount_cu FROM budget_reservations WHERE target_id = ? AND status = 'ACTIVE'",
+            (target_id,),
+        ).fetchone()
+        if bres is None:
+            return False
+        bday = conn.execute(
+            "SELECT reserved_cu FROM budget_days WHERE budget_date = ?", (bres["budget_date"],)
+        ).fetchone()
+        if bday is not None:
+            new_res = max(Decimal("0"), Decimal(bday["reserved_cu"]) - Decimal(bres["amount_cu"]))
+            conn.execute(
+                "UPDATE budget_days SET reserved_cu = ?, updated_at = ? WHERE budget_date = ?",
+                (str(new_res), now_iso, bres["budget_date"]),
+            )
+        conn.execute(
+            "UPDATE budget_reservations SET status = 'SETTLED', updated_at = ? WHERE reservation_id = ?",
+            (now_iso, bres["reservation_id"]),
+        )
+        return True
+
+    def _finalize_orphaned_jobs_in_conn(self, conn: Any, session_id: str, now_iso: str) -> list[str]:
+        """Cascade verified session release to any non-terminal linked jobs and settle lingering reservations."""
+        healed: list[str] = []
+        rows = conn.execute(
+            """
+            SELECT job_id, state, execution_state, artifact_state
+            FROM jobs
+            WHERE session_id = ? AND state IN ('UNKNOWN', 'CANCEL_REQUESTED', 'CLEANING', 'PROVISIONING', 'PREPARING', 'RUNNING')
+            """,
+            (session_id,),
+        ).fetchall()
+        for j in rows:
+            jid = j["job_id"]
+            st = j["state"]
+            exec_st = j["execution_state"]
+            art_st = j["artifact_state"]
+            if st == "CANCEL_REQUESTED":
+                final_state = "CANCELLED"
+                final_exec = "CANCELLED"
+            elif st == "CLEANING":
+                final_state = (
+                    "SUCCEEDED"
+                    if exec_st == "SUCCEEDED" and art_st in ("NONE", "VERIFIED")
+                    else "FAILED"
+                )
+                final_exec = exec_st
+            else:
+                final_state = "FAILED"
+                final_exec = "FAILED" if exec_st in ("PENDING", "UNKNOWN") else exec_st
+            conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, stage = ?, execution_state = ?, cleanup_state = 'RELEASED',
+                    waiting_reason = NULL, finished_at = COALESCE(finished_at, ?), updated_at = ?
+                WHERE job_id = ?
+                """,
+                (final_state, final_state, final_exec, now_iso, now_iso, jid),
+            )
+            self._release_reservation_in_conn(conn, jid, now_iso)
+            healed.append(jid)
+        return healed
+
     def _mark_released(self, session_id: str, endpoint_id: str | None, attempt_no: int) -> None:
         now_iso = self.db.clock.now_iso()
         with self.db.transaction() as conn:
@@ -148,6 +214,8 @@ class WatchdogService:
                 """,
                 (f"rel_{secrets.token_hex(6)}", session_id, endpoint_id, attempt_no, now_iso),
             )
+            self._release_reservation_in_conn(conn, session_id, now_iso)
+            self._finalize_orphaned_jobs_in_conn(conn, session_id, now_iso)
 
     async def run_once(self) -> dict[str, Any]:
         """Execute one deterministic Watchdog sweep (idle timeouts, hard deadlines, stale Worker takeover)."""
@@ -224,6 +292,37 @@ class WatchdogService:
                     reaped_hard.append(sid)
                 continue
 
+            # Reconcile UNKNOWN sessions (e.g. timed-out allocation): stop if present, or release if proven absent
+            if st == "UNKNOWN":
+                try:
+                    remote_now = await self.provider.sessions()
+                except AppError:
+                    continue
+                colab_name = s["colab_name"]
+                ep_id = s["endpoint_id"]
+                matched = any(
+                    (ep_id and rs.endpoint == ep_id) or (colab_name and rs.name == colab_name)
+                    for rs in remote_now
+                )
+                if matched:
+                    if await self._stop_with_verification(s):
+                        reaped_cleanup.append(sid)
+                    continue
+                is_gpu = int(s["is_gpu_slot"]) == 1
+                known_eps = {x["endpoint_id"] for x in active_sessions if x["endpoint_id"]}
+                known_names = {x["colab_name"] for x in active_sessions if x["colab_name"] and x["session_id"] != sid}
+                unattributed_same_class = [
+                    rs
+                    for rs in remote_now
+                    if rs.endpoint not in known_eps
+                    and rs.name not in known_names
+                    and ((rs.variant.upper() == "GPU" or rs.hardware.upper() != "CPU") == is_gpu)
+                ]
+                if not unattributed_same_class:
+                    self._mark_released(sid, ep_id, attempt_no=1)
+                    reaped_cleanup.append(sid)
+                continue
+
             # Retry failed cleanups / releasing sessions (A20)
             if st in ("RELEASING",) or s["cleanup_state"] == "CLEANUP_FAILED":
                 if await self._stop_with_verification(s):
@@ -241,10 +340,27 @@ class WatchdogService:
                 if await self._stop_with_verification(s):
                     reaped_idle.append(sid)
 
+        # 4. Heal orphaned UNKNOWN / CANCEL_REQUESTED / CLEANING jobs whose session was already released
+        healed_jobs: list[str] = []
+        now_iso = self.db.clock.now_iso()
+        with self.db.transaction() as conn:
+            orphans = conn.execute(
+                """
+                SELECT DISTINCT j.session_id
+                FROM jobs j
+                JOIN sessions s ON s.session_id = j.session_id
+                WHERE s.released_at IS NOT NULL
+                  AND j.state IN ('UNKNOWN', 'CANCEL_REQUESTED', 'CLEANING')
+                """
+            ).fetchall()
+            for o in orphans:
+                healed_jobs.extend(self._finalize_orphaned_jobs_in_conn(conn, o["session_id"], now_iso))
+
         return {
             "took_over_worker": took_over_worker,
             "reaped_idle": reaped_idle,
             "reaped_hard": reaped_hard,
             "reaped_cleanup": reaped_cleanup,
             "skipped_protected": skipped_protected,
+            "healed_jobs": healed_jobs,
         }

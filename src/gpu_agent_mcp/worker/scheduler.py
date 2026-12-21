@@ -1385,6 +1385,168 @@ class JobWorker:
             return None
         return await self.run_claimed_job(job)
 
+    async def _reconcile_uncertain_allocation(
+        self,
+        *,
+        jid: str,
+        session_id: str,
+        colab_name: str,
+        cfg_file: Path,
+        is_gpu: bool,
+        budget_reserved: bool,
+        cancelled_by_user: bool,
+        reason_message: str,
+    ) -> None:
+        """Verify backend after new_session timeout or mid-provisioning cancel so jobs & CU don't hang in UNKNOWN."""
+        # Check if CLI already persisted an endpoint in the isolated state file before timing out/cancelling
+        local_ep: str | None = None
+        if cfg_file.is_file():
+            try:
+                state_obj = json.loads(cfg_file.read_text(encoding="utf-8"))
+                entry = state_obj.get(colab_name) or {}
+                ep_val = str(entry.get("endpoint") or "").strip()
+                if ep_val:
+                    local_ep = ep_val
+            except Exception:
+                local_ep = None
+
+        remote_sessions: list[RemoteSessionInfo] | None = None
+        try:
+            remote_sessions = await self.provider.sessions()
+        except AppError:
+            remote_sessions = None
+
+        if remote_sessions is not None:
+            matched = next(
+                (
+                    rs
+                    for rs in remote_sessions
+                    if (local_ep and rs.endpoint == local_ep) or rs.name == colab_name
+                ),
+                None,
+            )
+            if matched is not None:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE sessions SET endpoint_id = ?, actual_accelerator = ?, updated_at = ? WHERE session_id = ?",
+                        (matched.endpoint, matched.hardware, self.db.clock.now_iso(), session_id),
+                    )
+                released = await self._stop_and_verify_session(session_id)
+                if released:
+                    if budget_reserved and self.budget_service is not None:
+                        self.budget_service.settle_reservation(target_id=jid, actual_used_cu=Decimal("0"))
+                    self.notify_session_released(is_gpu=is_gpu)
+                    if cancelled_by_user or self._is_cancel_requested(jid):
+                        now_iso = self.db.clock.now_iso()
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                """
+                                UPDATE jobs
+                                SET state = 'CANCELLED', stage = 'CANCELLED', execution_state = 'CANCELLED',
+                                    cleanup_state = 'RELEASED', error_json = NULL,
+                                    finished_at = COALESCE(finished_at, ?), updated_at = ?
+                                WHERE job_id = ?
+                                """,
+                                (now_iso, now_iso, jid),
+                            )
+                    else:
+                        self._set_job_error(
+                            jid,
+                            state="FAILED",
+                            code=ErrorCode.ALLOCATION_UNKNOWN,
+                            message=f"{reason_message}; verified remote VM stopped and released",
+                            execution_state="FAILED",
+                            cleanup_state="RELEASED",
+                        )
+                    return
+                # Stop failed -> keep RELEASING/CLEANUP_FAILED for Watchdog retry
+                self._set_job_error(
+                    jid,
+                    state="CLEANING",
+                    code=ErrorCode.CLEANUP_FAILED,
+                    message=f"{reason_message}; failed to confirm remote VM release",
+                    execution_state="CANCELLED" if cancelled_by_user else "UNKNOWN",
+                    cleanup_state="CLEANUP_FAILED",
+                )
+                return
+
+            # No direct match -> check whether any unattributed remote session of same GPU/CPU class exists
+            with self.db.read_conn() as conn:
+                managed_eps = {
+                    r["endpoint_id"]
+                    for r in conn.execute(
+                        "SELECT endpoint_id FROM sessions WHERE endpoint_id IS NOT NULL AND released_at IS NULL"
+                    ).fetchall()
+                }
+                managed_names = {
+                    r["colab_name"]
+                    for r in conn.execute(
+                        "SELECT colab_name FROM sessions WHERE colab_name IS NOT NULL AND released_at IS NULL AND session_id != ?",
+                        (session_id,),
+                    ).fetchall()
+                }
+            unattributed_same_class = [
+                rs
+                for rs in remote_sessions
+                if rs.endpoint not in managed_eps
+                and rs.name not in managed_names
+                and ((rs.variant.upper() == "GPU" or rs.hardware.upper() != "CPU") == is_gpu)
+            ]
+            if not unattributed_same_class:
+                # Proven absent on Google backend! Free slot and reservation immediately.
+                now_iso = self.db.clock.now_iso()
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET state = 'RELEASED', cleanup_state = 'NOT_ALLOCATED', slot_active = 0,
+                            colab_name = NULL, released_at = ?, updated_at = ?
+                        WHERE session_id = ?
+                        """,
+                        (now_iso, now_iso, session_id),
+                    )
+                if budget_reserved and self.budget_service is not None:
+                    self.budget_service.settle_reservation(target_id=jid, actual_used_cu=Decimal("0"))
+                self.notify_session_released(is_gpu=is_gpu)
+                if cancelled_by_user or self._is_cancel_requested(jid):
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            """
+                            UPDATE jobs
+                            SET state = 'CANCELLED', stage = 'CANCELLED', execution_state = 'CANCELLED',
+                                cleanup_state = 'NOT_ALLOCATED', error_json = NULL,
+                                finished_at = COALESCE(finished_at, ?), updated_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (now_iso, now_iso, jid),
+                        )
+                else:
+                    self._set_job_error(
+                        jid,
+                        state="FAILED",
+                        code=ErrorCode.ALLOCATION_UNKNOWN,
+                        message=f"{reason_message}; verified no remote VM was allocated",
+                        execution_state="FAILED",
+                        artifact_state="NONE",
+                        cleanup_state="NOT_ALLOCATED",
+                    )
+                return
+
+        # Conservative fallback: backend unreachable or ambiguous unattributed VM exists -> mark UNKNOWN for Watchdog
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE sessions SET state = 'UNKNOWN', cleanup_state = 'UNKNOWN', updated_at = ? WHERE session_id = ?",
+                (self.db.clock.now_iso(), session_id),
+            )
+        self._set_job_error(
+            jid,
+            state="CANCEL_REQUESTED" if cancelled_by_user else "UNKNOWN",
+            code=ErrorCode.ALLOCATION_UNKNOWN,
+            message=reason_message,
+            execution_state="CANCELLED" if cancelled_by_user else "UNKNOWN",
+            cleanup_state="UNKNOWN",
+        )
+
     async def run_claimed_job(self, job: dict[str, Any]) -> str:
         """Execute an already-claimed job concurrently with rolling CU billing and upstream cap backoff."""
         jid = job["job_id"]
@@ -1511,27 +1673,39 @@ class JobWorker:
 
         # Provision Colab VM (Google enforces upstream concurrent limits dynamically!)
         try:
-            remote_info: RemoteSessionInfo = await self.provider.new_session(
-                name=colab_name,
-                accelerator=job["requested_accelerator"],
-                config_file=cfg_file,
+            remote_info: RemoteSessionInfo = await self._run_cancellable(
+                jid,
+                self.provider.new_session(
+                    name=colab_name,
+                    accelerator=job["requested_accelerator"],
+                    config_file=cfg_file,
+                ),
             )
             self._job_retry_counts.pop(jid, None)
+        except _JobCancelled:
+            await self._reconcile_uncertain_allocation(
+                jid=jid,
+                session_id=session_id,
+                colab_name=colab_name,
+                cfg_file=cfg_file,
+                is_gpu=is_gpu,
+                budget_reserved=budget_reserved,
+                cancelled_by_user=True,
+                reason_message="Job cancelled while provisioning Colab VM",
+            )
+            return jid
         except AppError as exc:
             if exc.code == ErrorCode.ALLOCATION_UNKNOWN:
-                # Unknown allocation: keep GPU slot occupied and mark UNKNOWN; NEVER re-run new!
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE sessions SET state = 'UNKNOWN', cleanup_state = 'UNKNOWN', updated_at = ? WHERE session_id = ?",
-                        (self.db.clock.now_iso(), session_id),
-                    )
-                self._set_job_error(
-                    jid,
-                    state="UNKNOWN",
-                    code=ErrorCode.ALLOCATION_UNKNOWN,
-                    message=exc.message,
-                    execution_state="UNKNOWN",
-                    cleanup_state="UNKNOWN",
+                # Verify backend immediately: if proven absent or cleanly stopped, free slot & budget reservation!
+                await self._reconcile_uncertain_allocation(
+                    jid=jid,
+                    session_id=session_id,
+                    colab_name=colab_name,
+                    cfg_file=cfg_file,
+                    is_gpu=is_gpu,
+                    budget_reserved=budget_reserved,
+                    cancelled_by_user=self._is_cancel_requested(jid),
+                    reason_message=exc.message,
                 )
                 return jid
 

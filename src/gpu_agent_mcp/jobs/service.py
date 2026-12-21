@@ -386,10 +386,13 @@ class JobService:
         job = self.authorizer.check_job_access(auth, job_id, need_cancel=True)
 
         def creator(conn) -> tuple[str, dict[str, Any]]:
-            row = conn.execute("SELECT state, cleanup_state FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            row = conn.execute(
+                "SELECT state, cleanup_state, session_id FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
             assert row is not None
             cur_state = row["state"]
             cur_cleanup = row["cleanup_state"]
+            sid = row["session_id"]
             now_iso = self.db.clock.now_iso()
 
             if cur_state in ("QUEUED", "AWAITING_APPROVAL", "PREFLIGHT"):
@@ -397,7 +400,8 @@ class JobService:
                     """
                     UPDATE jobs
                     SET state = 'CANCELLED', stage = 'CANCELLED', execution_state = 'CANCELLED',
-                        cleanup_state = 'NOT_ALLOCATED', finished_at = ?, updated_at = ?
+                        cleanup_state = 'NOT_ALLOCATED', waiting_reason = NULL,
+                        finished_at = ?, updated_at = ?
                     WHERE job_id = ?
                     """,
                     (now_iso, now_iso, job_id),
@@ -409,6 +413,57 @@ class JobService:
                     (now_iso, job_id),
                 )
                 new_state, new_cleanup = "CANCEL_REQUESTED", cur_cleanup
+            elif cur_state == "UNKNOWN":
+                srow = (
+                    conn.execute("SELECT state, released_at FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+                    if sid
+                    else None
+                )
+                if srow is None or srow["released_at"] is not None:
+                    # Session was never created or already confirmed absent on Google -> finalize immediately
+                    final_cleanup = "RELEASED" if srow is not None else "NOT_ALLOCATED"
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                        SET state = 'CANCELLED', stage = 'CANCELLED', execution_state = 'CANCELLED',
+                            cleanup_state = ?, waiting_reason = NULL,
+                            finished_at = COALESCE(finished_at, ?), updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (final_cleanup, now_iso, now_iso, job_id),
+                    )
+                    # Release any lingering ACTIVE budget reservation for this job
+                    bres = conn.execute(
+                        "SELECT reservation_id, budget_date, amount_cu FROM budget_reservations WHERE target_id = ? AND status = 'ACTIVE'",
+                        (job_id,),
+                    ).fetchone()
+                    if bres is not None:
+                        bday = conn.execute(
+                            "SELECT reserved_cu FROM budget_days WHERE budget_date = ?", (bres["budget_date"],)
+                        ).fetchone()
+                        if bday is not None:
+                            new_res = max(Decimal("0"), Decimal(bday["reserved_cu"]) - Decimal(bres["amount_cu"]))
+                            conn.execute(
+                                "UPDATE budget_days SET reserved_cu = ?, updated_at = ? WHERE budget_date = ?",
+                                (str(new_res), now_iso, bres["budget_date"]),
+                            )
+                        conn.execute(
+                            "UPDATE budget_reservations SET status = 'SETTLED', updated_at = ? WHERE reservation_id = ?",
+                            (now_iso, bres["reservation_id"]),
+                        )
+                    new_state, new_cleanup = "CANCELLED", final_cleanup
+                else:
+                    # Session still unverified -> mark CANCEL_REQUESTED and trigger Watchdog reconciliation
+                    conn.execute(
+                        "UPDATE jobs SET state = 'CANCEL_REQUESTED', updated_at = ? WHERE job_id = ?",
+                        (now_iso, job_id),
+                    )
+                    if srow["state"] in ("UNKNOWN", "ALLOCATING"):
+                        conn.execute(
+                            "UPDATE sessions SET state = 'RELEASING', cleanup_state = 'PENDING', updated_at = ? WHERE session_id = ?",
+                            (now_iso, sid),
+                        )
+                    new_state, new_cleanup = "CANCEL_REQUESTED", "PENDING"
             else:
                 # COLLECTING / CLEANING / terminal states: never abort protected collection!
                 new_state, new_cleanup = cur_state, cur_cleanup

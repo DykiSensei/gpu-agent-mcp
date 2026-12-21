@@ -197,7 +197,7 @@ class SubprocessColabProvider:
             "new",
             args,
             config_file=config_file,
-            timeout_s=90.0,
+            timeout_s=150.0,
             timeout_error_code=ErrorCode.ALLOCATION_UNKNOWN,
         )
         if res.exit_code != 0:

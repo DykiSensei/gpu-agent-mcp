@@ -268,3 +268,171 @@ async def test_temporary_budget_reservation_contention_queues_instead_of_failing
     worker.notify_session_released(is_gpu=True)
     await worker.process_next_job()
     assert app.state.query_service.get_job(ctx, job_id=j2)["state"] == "SUCCEEDED"
+
+
+async def test_allocation_unknown_timeout_verifies_backend_and_frees_reservation(
+    tmp_path, fake_clock: FakeClock
+) -> None:
+    cfg = _make_cfg(tmp_path, daily_cu_limit=30.0, rolling_slice_s=1800)
+    provider = FakeColabProvider(clock=fake_clock)
+    app = create_app(cfg, provider=provider, clock=fake_clock, host_free_floor_bytes=0)
+    worker = app.state.worker
+    worker.release_check_delay_s = 0.0
+
+    bot = app.state.identity.create_principal(name="alloc_timeout_bot")
+    ctx = app.state.identity.authenticate_api_key(
+        app.state.identity.create_api_key(principal_id=bot["principal_id"])["api_key"]
+    )
+    ws_id = bot["private_workspace_id"]
+    wf = app.state.file_service.write_text_file(
+        ctx, workspace_id=ws_id, path="m.py", text="print(1)\n", request_id="wf-at"
+    )
+
+    async def timeout_new_session(**_kwargs):
+        raise AppError(ErrorCode.ALLOCATION_UNKNOWN, "Colab CLI 'new' timed out after 150.0s", http_status=504)
+
+    provider.new_session = timeout_new_session  # type: ignore[method-assign]
+
+    jid = app.state.job_service.submit_job(
+        ctx, workspace_id=ws_id, request_id="j-l4-timeout", accelerator="L4",
+        inputs=[{"file_id": wf["file_id"], "path": "m.py"}], entrypoint="m.py", timeout_s=3600,
+    )["job_id"]
+
+    await worker.process_next_job()
+    info = app.state.query_service.get_job(ctx, job_id=jid)
+    assert info["state"] == "FAILED"
+    assert info["cleanup_state"] == "NOT_ALLOCATED"
+    assert info["error"]["code"] == ErrorCode.ALLOCATION_UNKNOWN
+
+    # Budget reservation (1.20 CU for L4 30m slice) must be immediately freed!
+    u = await app.state.query_service.get_usage(ctx)
+    assert u["daily_budget"]["reserved_cu"] == 0.0
+    assert u["concurrency"]["active_gpu_sessions"] == 0
+
+
+async def test_cancel_during_provisioning_and_cancel_unknown_job_frees_budget(
+    tmp_path, fake_clock: FakeClock
+) -> None:
+    cfg = _make_cfg(tmp_path, daily_cu_limit=30.0, rolling_slice_s=1800)
+    provider = FakeColabProvider(clock=fake_clock)
+    app = create_app(cfg, provider=provider, clock=fake_clock, host_free_floor_bytes=0)
+    worker = app.state.worker
+    worker.release_check_delay_s = 0.0
+    worker.cancel_poll_s = 0.02
+
+    bot = app.state.identity.create_principal(name="cancel_prov_bot")
+    ctx = app.state.identity.authenticate_api_key(
+        app.state.identity.create_api_key(principal_id=bot["principal_id"])["api_key"]
+    )
+    ws_id = bot["private_workspace_id"]
+    wf = app.state.file_service.write_text_file(
+        ctx, workspace_id=ws_id, path="m.py", text="print(1)\n", request_id="wf-cp"
+    )
+
+    entered = asyncio.Event()
+
+    async def slow_new_session(**_kwargs):
+        entered.set()
+        await asyncio.sleep(10.0)
+        raise AssertionError("should have been cancelled")
+
+    provider.new_session = slow_new_session  # type: ignore[method-assign]
+
+    jid = app.state.job_service.submit_job(
+        ctx, workspace_id=ws_id, request_id="j-cancel-prov", accelerator="L4",
+        inputs=[{"file_id": wf["file_id"], "path": "m.py"}], entrypoint="m.py", timeout_s=3600,
+    )["job_id"]
+
+    task = asyncio.create_task(worker.process_next_job())
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    c_res = app.state.job_service.cancel_job(ctx, job_id=jid, request_id="cancel-1")
+    assert c_res["state"] == "CANCEL_REQUESTED"
+    await asyncio.wait_for(task, timeout=2.0)
+
+    info = app.state.query_service.get_job(ctx, job_id=jid)
+    assert info["state"] == "CANCELLED"
+    assert info["cleanup_state"] == "NOT_ALLOCATED"
+    u = await app.state.query_service.get_usage(ctx)
+    assert u["daily_budget"]["reserved_cu"] == 0.0
+
+    # Also verify cancel_job works on a legacy UNKNOWN job whose session was already released
+    jid2 = app.state.job_service.submit_job(
+        ctx, workspace_id=ws_id, request_id="j-legacy-unk", accelerator="L4",
+        inputs=[{"file_id": wf["file_id"], "path": "m.py"}], entrypoint="m.py", timeout_s=3600,
+    )["job_id"]
+    now_iso = app.state.db.clock.now_iso()
+    app.state.budget_service.reserve_for_allocation(
+        target_id=jid2, accelerator="L4", duration_s=1800, account_balance_cu=Decimal("380.0")
+    )
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO sessions(
+                session_id, workspace_id, owner_principal_id, colab_name, requested_accelerator,
+                state, cleanup_state, is_gpu_slot, slot_active, idle_timeout_s,
+                released_at, created_at, updated_at
+            ) VALUES ('sess_rel_unk', ?, ?, 'ga-relunk', 'L4', 'RELEASED', 'RELEASED', 1, 0, 180, ?, ?, ?)
+            """,
+            (ws_id, bot["principal_id"], now_iso, now_iso, now_iso),
+        )
+        conn.execute(
+            "UPDATE jobs SET session_id = 'sess_rel_unk', state = 'UNKNOWN', cleanup_state = 'UNKNOWN' WHERE job_id = ?",
+            (jid2,),
+        )
+
+    c2 = app.state.job_service.cancel_job(ctx, job_id=jid2, request_id="cancel-unk")
+    assert c2["state"] == "CANCELLED"
+    assert c2["cleanup_state"] == "RELEASED"
+    u2 = await app.state.query_service.get_usage(ctx)
+    assert u2["daily_budget"]["reserved_cu"] == 0.0
+
+
+async def test_watchdog_reconciles_unknown_session_and_cascades_to_job_and_budget(
+    tmp_path, fake_clock: FakeClock
+) -> None:
+    cfg = _make_cfg(tmp_path, daily_cu_limit=30.0, rolling_slice_s=1800)
+    provider = FakeColabProvider(clock=fake_clock)
+    app = create_app(cfg, provider=provider, clock=fake_clock, host_free_floor_bytes=0)
+    watchdog = app.state.watchdog
+    watchdog.release_check_delay_s = 0.0
+
+    bot = app.state.identity.create_principal(name="wd_unk_bot")
+    ctx = app.state.identity.authenticate_api_key(
+        app.state.identity.create_api_key(principal_id=bot["principal_id"])["api_key"]
+    )
+    ws_id = bot["private_workspace_id"]
+    wf = app.state.file_service.write_text_file(
+        ctx, workspace_id=ws_id, path="m.py", text="print(1)\n", request_id="wf-wd"
+    )
+    jid = app.state.job_service.submit_job(
+        ctx, workspace_id=ws_id, request_id="j-wd-unk", accelerator="L4",
+        inputs=[{"file_id": wf["file_id"], "path": "m.py"}], entrypoint="m.py", timeout_s=3600,
+    )["job_id"]
+    now_iso = app.state.db.clock.now_iso()
+    app.state.budget_service.reserve_for_allocation(
+        target_id=jid, accelerator="L4", duration_s=1800, account_balance_cu=Decimal("380.0")
+    )
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO sessions(
+                session_id, workspace_id, owner_principal_id, colab_name, requested_accelerator,
+                state, cleanup_state, is_gpu_slot, slot_active, idle_timeout_s,
+                created_at, updated_at
+            ) VALUES ('sess_wd_unk', ?, ?, 'ga-wdunk', 'L4', 'UNKNOWN', 'UNKNOWN', 1, 1, 180, ?, ?)
+            """,
+            (ws_id, bot["principal_id"], now_iso, now_iso),
+        )
+        conn.execute(
+            "UPDATE jobs SET session_id = 'sess_wd_unk', state = 'UNKNOWN', cleanup_state = 'UNKNOWN' WHERE job_id = ?",
+            (jid,),
+        )
+
+    summary = await watchdog.run_once()
+    assert "sess_wd_unk" in summary["reaped_cleanup"]
+    info = app.state.query_service.get_job(ctx, job_id=jid)
+    assert info["state"] == "FAILED"
+    assert info["cleanup_state"] == "RELEASED"
+    u = await app.state.query_service.get_usage(ctx)
+    assert u["daily_budget"]["reserved_cu"] == 0.0
